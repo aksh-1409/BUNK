@@ -1,0 +1,41 @@
+# Files to ignore during Render deployment
+
+# Android build files
+android/
+*.apk
+*.aab
+
+# iOS files
+ios/
+
+# Expo files
+.expo/
+web-build/
+
+# Admin panel (if not needed on server)
+# admin-panel/
+
+# Documentation
+*.md
+!README.md
+
+# Test files
+test/
+tests/
+*.test.js
+*.spec.js
+
+# Development files
+.vscode/
+.idea/
+
+# Logs
+logs/
+*.log
+
+# Temporary files
+tmp/
+temp/
+
+# APK files
+app-release-*.apk

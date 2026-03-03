@@ -318,9 +318,30 @@ const attendanceSessionSchema = new mongoose.Schema({
     randomRingTime: Date,
     timeBeforeRandomRing: Number,
 
+    // Offline timer events (NEW)
+    offlineEvents: [{
+        eventId: String,
+        disconnectedAt: Date,
+        reconnectedAt: Date,
+        offlineDuration: Number,        // Total offline seconds
+        acceptedDuration: Number,       // Accepted offline seconds
+        wifiBSSID: String,              // WiFi during offline
+        wifiChecks: Number,             // Number of WiFi verifications
+        randomRingsCount: Number,       // Rings during offline
+        randomRingsVerified: Boolean,   // Were rings verified?
+        rejectionReason: String,        // Why time was rejected
+        lectureTransition: {            // Lecture change during offline
+            split: Boolean,
+            lecture1Duration: Number,
+            lecture2Duration: Number,
+            lecture1: mongoose.Schema.Types.Mixed,
+            lecture2: mongoose.Schema.Types.Mixed
+        }
+    }],
+
     // Security audit trail
     securityEvents: [{
-        type: { type: String }, // 'start', 'stop', 'pause', 'resume', 'sync', 'drift_detected'
+        type: { type: String }, // 'start', 'stop', 'pause', 'resume', 'sync', 'drift_detected', 'offline_sync'
         timestamp: { type: Date, default: Date.now },
         reason: String,
         data: mongoose.Schema.Types.Mixed
@@ -2119,6 +2140,374 @@ app.post('/api/attendance/resume-unified-timer', async (req, res) => {
         res.status(500).json({ success: false, error: error.message });
     }
 });
+
+// ============================================
+// OFFLINE TIMER SYNC SYSTEM
+// ============================================
+
+// Sync offline time when internet reconnects
+app.post('/api/attendance/sync-offline-time', async (req, res) => {
+    try {
+        const { studentId, offlineEvent } = req.body;
+
+        console.log('🔄 Processing offline time sync:', {
+            studentId,
+            eventId: offlineEvent.eventId,
+            offlineDuration: offlineEvent.offlineDuration
+        });
+
+        const {
+            eventId,
+            disconnectedAt,
+            reconnectedAt,
+            offlineDuration,
+            lastServerTimer,
+            proposedNewTimer,
+            wifiBSSID,
+            wifiChecks,
+            disconnectedInLecture,
+            reconnectedInLecture
+        } = offlineEvent;
+
+        // Validate input
+        if (!studentId || !eventId || offlineDuration === undefined) {
+            return res.status(400).json({
+                success: false,
+                error: 'Missing required fields'
+            });
+        }
+
+        // Get student info
+        const student = await StudentManagement.findOne({ _id: studentId });
+        if (!student) {
+            return res.status(404).json({
+                success: false,
+                error: 'Student not found'
+            });
+        }
+
+        const today = new Date(disconnectedAt);
+        today.setHours(0, 0, 0, 0);
+
+        // Find attendance session
+        let session = await AttendanceSession.findOne({
+            studentId,
+            date: today
+        });
+
+        if (!session) {
+            return res.status(404).json({
+                success: false,
+                error: 'No active session found',
+                reason: 'session_not_found'
+            });
+        }
+
+        // Validate: Was student present before disconnect?
+        if (session.timerValue !== lastServerTimer) {
+            console.warn('⚠️ Timer mismatch:', {
+                serverTimer: session.timerValue,
+                clientLastTimer: lastServerTimer
+            });
+        }
+
+        // Check for lecture transition
+        const isSameLecture = checkLectureContinuation(
+            disconnectedInLecture,
+            reconnectedInLecture
+        );
+
+        let acceptedDuration = offlineDuration;
+        let rejectionReason = null;
+        let lectureTransition = null;
+
+        // Handle lecture transition
+        if (!isSameLecture && disconnectedInLecture && reconnectedInLecture) {
+            console.log('🔄 Lecture transition detected, splitting offline time');
+            
+            const disconnectTime = new Date(disconnectedAt);
+            const reconnectTime = new Date(reconnectedAt);
+            
+            // Calculate lecture end time
+            const lectureEndTime = new Date(disconnectedInLecture.endTime);
+            
+            // Split offline time
+            const timeInLecture1 = Math.max(0, (lectureEndTime - disconnectTime) / 1000);
+            const timeInLecture2 = Math.max(0, (reconnectTime - lectureEndTime) / 1000);
+            
+            lectureTransition = {
+                split: true,
+                lecture1Duration: Math.min(timeInLecture1, offlineDuration),
+                lecture2Duration: Math.min(timeInLecture2, offlineDuration),
+                lecture1: disconnectedInLecture,
+                lecture2: reconnectedInLecture
+            };
+            
+            console.log('📊 Offline time split:', lectureTransition);
+        }
+
+        // Check for random rings during offline period
+        const disconnectTimestamp = new Date(disconnectedAt);
+        const reconnectTimestamp = new Date(reconnectedAt);
+
+        const randomRings = await RandomRing.find({
+            semester: student.semester,
+            branch: student.branch,
+            triggeredAt: {
+                $gte: disconnectTimestamp,
+                $lte: reconnectTimestamp
+            },
+            status: 'active'
+        }).sort({ triggeredAt: 1 });
+
+        const missedRandomRings = [];
+        let randomRingsVerified = true;
+
+        if (randomRings.length > 0) {
+            console.log(`🔔 Found ${randomRings.length} random rings during offline period`);
+
+            for (const ring of randomRings) {
+                const ringTime = new Date(ring.triggeredAt);
+                const secondsSinceDisconnect = (ringTime - disconnectTimestamp) / 1000;
+                const proposedTimerAtRing = lastServerTimer + secondsSinceDisconnect;
+
+                // Check if student claims to be present during ring time
+                if (proposedNewTimer >= proposedTimerAtRing) {
+                    console.log(`⚠️ Student claims presence during ring at ${ring.triggeredAt}`);
+                    
+                    missedRandomRings.push({
+                        ringId: ring._id,
+                        triggeredAt: ring.triggeredAt,
+                        subject: ring.subject,
+                        room: ring.room,
+                        requiresVerification: true,
+                        timeoutSeconds: 30
+                    });
+
+                    // Don't accept time beyond this ring until verified
+                    randomRingsVerified = false;
+                }
+            }
+
+            // If rings not verified, only accept time until first ring
+            if (!randomRingsVerified && missedRandomRings.length > 0) {
+                const firstRingTime = new Date(missedRandomRings[0].triggeredAt);
+                const maxAcceptableTime = (firstRingTime - disconnectTimestamp) / 1000;
+                acceptedDuration = Math.min(offlineDuration, maxAcceptableTime);
+                rejectionReason = 'pending_random_ring_verification';
+                
+                console.log(`⏸️ Accepting only ${acceptedDuration}s until ring verification`);
+            }
+        }
+
+        // Validate offline duration is reasonable
+        if (offlineDuration > 7200) { // 2 hours max
+            console.warn('⚠️ Excessive offline duration:', offlineDuration);
+            acceptedDuration = Math.min(acceptedDuration, 7200);
+            rejectionReason = rejectionReason || 'excessive_duration';
+        }
+
+        // Check if entire lecture was offline
+        if (disconnectedInLecture) {
+            const lectureStart = new Date(disconnectedInLecture.startTime);
+            const lectureEnd = new Date(disconnectedInLecture.endTime);
+            const lectureDuration = (lectureEnd - lectureStart) / 1000;
+            
+            // If offline for entire lecture (>95%), mark as absent
+            if (offlineDuration >= lectureDuration * 0.95) {
+                console.warn('⚠️ Student offline for entire lecture');
+                acceptedDuration = 0;
+                rejectionReason = 'offline_entire_lecture';
+            }
+        }
+
+        // Update session with accepted offline time
+        const newTimerValue = session.timerValue + acceptedDuration;
+        session.timerValue = newTimerValue;
+        session.lastUpdate = new Date(reconnectedAt);
+        session.wifiConnected = true;
+        session.isActive = true;
+
+        // Store offline event in session
+        if (!session.offlineEvents) {
+            session.offlineEvents = [];
+        }
+
+        session.offlineEvents.push({
+            eventId,
+            disconnectedAt,
+            reconnectedAt,
+            offlineDuration,
+            acceptedDuration,
+            wifiBSSID,
+            wifiChecks,
+            randomRingsCount: randomRings.length,
+            randomRingsVerified,
+            rejectionReason,
+            lectureTransition
+        });
+
+        await session.save();
+
+        console.log('✅ Offline time synced:', {
+            eventId,
+            offlineDuration,
+            acceptedDuration,
+            newTimerValue,
+            missedRings: missedRandomRings.length
+        });
+
+        // Broadcast update to teachers
+        io.emit('student_timer_updated', {
+            studentId,
+            timerValue: newTimerValue,
+            offlineSync: true,
+            acceptedDuration
+        });
+
+        res.json({
+            success: true,
+            accepted: acceptedDuration > 0,
+            acceptedDuration,
+            rejectionReason,
+            newServerTimer: newTimerValue,
+            missedRandomRings,
+            randomRingsVerified,
+            lectureTransition,
+            message: missedRandomRings.length > 0 
+                ? 'Offline time pending verification' 
+                : 'Offline time accepted'
+        });
+
+    } catch (error) {
+        console.error('❌ Error syncing offline time:', error);
+        res.status(500).json({
+            success: false,
+            error: error.message
+        });
+    }
+});
+
+// Verify missed random rings (retroactive verification)
+app.post('/api/attendance/verify-missed-rings', async (req, res) => {
+    try {
+        const { studentId, offlineEventId, verifiedRings } = req.body;
+
+        console.log('🔔 Verifying missed random rings:', {
+            studentId,
+            offlineEventId,
+            verifiedCount: verifiedRings.length
+        });
+
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+
+        const session = await AttendanceSession.findOne({
+            studentId,
+            date: today
+        });
+
+        if (!session) {
+            return res.status(404).json({
+                success: false,
+                error: 'Session not found'
+            });
+        }
+
+        // Find the offline event
+        const offlineEvent = session.offlineEvents.find(
+            e => e.eventId === offlineEventId
+        );
+
+        if (!offlineEvent) {
+            return res.status(404).json({
+                success: false,
+                error: 'Offline event not found'
+            });
+        }
+
+        // Calculate additional time to accept
+        const originalAccepted = offlineEvent.acceptedDuration;
+        const totalOffline = offlineEvent.offlineDuration;
+        const additionalTime = totalOffline - originalAccepted;
+
+        // Update session timer
+        session.timerValue += additionalTime;
+        offlineEvent.acceptedDuration = totalOffline;
+        offlineEvent.randomRingsVerified = true;
+        offlineEvent.rejectionReason = null;
+
+        await session.save();
+
+        console.log('✅ Missed rings verified, added time:', additionalTime);
+
+        // Broadcast update
+        io.emit('student_timer_updated', {
+            studentId,
+            timerValue: session.timerValue,
+            ringVerification: true
+        });
+
+        res.json({
+            success: true,
+            additionalTimeAdded: additionalTime,
+            newServerTimer: session.timerValue,
+            message: 'Random rings verified successfully'
+        });
+
+    } catch (error) {
+        console.error('❌ Error verifying missed rings:', error);
+        res.status(500).json({
+            success: false,
+            error: error.message
+        });
+    }
+});
+
+// Get offline events for a session
+app.get('/api/attendance/offline-events/:sessionId', async (req, res) => {
+    try {
+        const { sessionId } = req.params;
+        
+        console.log('📴 Fetching offline events for session:', sessionId);
+        
+        const session = await AttendanceSession.findById(sessionId);
+        
+        if (!session) {
+            return res.status(404).json({
+                success: false,
+                error: 'Session not found'
+            });
+        }
+        
+        res.json({
+            success: true,
+            offlineEvents: session.offlineEvents || [],
+            studentId: session.studentId,
+            studentName: session.studentName,
+            date: session.date
+        });
+        
+    } catch (error) {
+        console.error('❌ Error fetching offline events:', error);
+        res.status(500).json({
+            success: false,
+            error: error.message
+        });
+    }
+});
+
+// Helper function to check lecture continuation
+function checkLectureContinuation(lecture1, lecture2) {
+    if (!lecture1 || !lecture2) return false;
+    
+    return (
+        lecture1.subject === lecture2.subject &&
+        lecture1.professor === lecture2.professor &&
+        lecture1.classroom === lecture2.classroom &&
+        lecture1.wifiBSSID === lecture2.wifiBSSID
+    );
+}
 
 // ============================================
 // LEGACY ATTENDANCE TRACKING SYSTEM (DEPRECATED)

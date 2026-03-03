@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   StyleSheet, Text, View, TouchableOpacity, ActivityIndicator,
-  Animated, TextInput, ScrollView, FlatList, AppState, useColorScheme, Image, Modal, RefreshControl, PermissionsAndroid, Platform
+  Animated, TextInput, ScrollView, FlatList, AppState, useColorScheme, Image, Modal, RefreshControl, PermissionsAndroid, Platform, Alert
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -36,6 +36,10 @@ import TestBSSID from './TestBSSID';
 // SECURITY FIX: Import unified timer manager
 import { useUnifiedTimer } from './UnifiedTimerManager';
 import SecurityStatusIndicator from './SecurityStatusIndicator';
+// Offline Timer Integration
+import { useOfflineTimer } from './OfflineTimerManager';
+import RetroactiveRandomRingDialog from './RetroactiveRandomRingDialog';
+import NetInfo from '@react-native-community/netinfo';
 // WiFi BSSID Integration from LetsBunk
 
 // Configuration - Using computer IP for mobile device testing
@@ -187,6 +191,26 @@ export default function App() {
     isSecure,
     securityStatus
   } = unifiedTimer;
+
+  // OFFLINE TIMER INTEGRATION
+  const offlineTimer = useOfflineTimer(
+    studentId,
+    {
+      lectureId: currentClassInfo?.lectureId || `${serverTimerData?.lectureSubject}_${serverTimerData?.lectureRoom}`,
+      subject: serverTimerData?.lectureSubject || currentClassInfo?.subject,
+      professor: serverTimerData?.lectureTeacher || currentClassInfo?.teacher,
+      classroom: serverTimerData?.lectureRoom || currentClassInfo?.room,
+      wifiBSSID: wifiDebugInfo?.currentBSSID,
+      startTime: serverTimerData?.lectureStartTime || currentClassInfo?.startTime,
+      endTime: serverTimerData?.lectureEndTime || currentClassInfo?.endTime
+    },
+    SOCKET_URL
+  );
+
+  // Offline timer states
+  const [showRetroactiveRings, setShowRetroactiveRings] = useState(false);
+  const [missedRings, setMissedRings] = useState([]);
+  const [isInternetConnected, setIsInternetConnected] = useState(true);
 
   // Teacher-specific timetable states
   const [showTimetable, setShowTimetable] = useState(false);
@@ -705,6 +729,146 @@ export default function App() {
       clearTimeout(initialHeartbeat);
     };
   }, [isRunning, selectedRole, studentId, serverTimerData.attendedSeconds]);
+
+  // OFFLINE TIMER: Monitor internet connectivity
+  useEffect(() => {
+    const unsubscribe = NetInfo.addEventListener(state => {
+      const wasConnected = isInternetConnected;
+      const isConnected = state.isConnected && state.isInternetReachable;
+      
+      setIsInternetConnected(isConnected);
+      
+      console.log('🌐 Internet status changed:', {
+        connected: isConnected,
+        type: state.type,
+        isInternetReachable: state.isInternetReachable,
+        wasConnected: wasConnected
+      });
+      
+      // Internet disconnected - start offline timer
+      if (wasConnected && !isConnected && isRunning && !offlineTimer.isOffline && selectedRole === 'student') {
+        console.log('📴 Internet lost, starting offline timer');
+        console.log('   Last server timer:', serverTimerData.attendedSeconds);
+        offlineTimer.startOfflineTimer(serverTimerData.attendedSeconds);
+      }
+      
+      // Internet reconnected - sync offline time
+      if (!wasConnected && isConnected && offlineTimer.isOffline && selectedRole === 'student') {
+        console.log('🌐 Internet restored, syncing offline time');
+        handleOfflineSync();
+      }
+    });
+    
+    return () => unsubscribe();
+  }, [isInternetConnected, isRunning, offlineTimer.isOffline, serverTimerData.attendedSeconds, selectedRole]);
+
+  // OFFLINE TIMER: Handle offline sync
+  const handleOfflineSync = async () => {
+    try {
+      console.log('🔄 Starting offline sync...');
+      
+      const result = await offlineTimer.syncOfflineTime({
+        lectureId: currentClassInfo?.lectureId || `${serverTimerData?.lectureSubject}_${serverTimerData?.lectureRoom}`,
+        subject: serverTimerData?.lectureSubject || currentClassInfo?.subject,
+        professor: serverTimerData?.lectureTeacher || currentClassInfo?.teacher,
+        classroom: serverTimerData?.lectureRoom || currentClassInfo?.room,
+        wifiBSSID: wifiDebugInfo?.currentBSSID,
+        startTime: serverTimerData?.lectureStartTime || currentClassInfo?.startTime,
+        endTime: serverTimerData?.lectureEndTime || currentClassInfo?.endTime
+      });
+      
+      if (result.success) {
+        console.log('✅ Offline sync successful');
+        
+        // Update server timer with new value
+        setServerTimerData(prev => ({
+          ...prev,
+          attendedSeconds: result.newServerTimer
+        }));
+        
+        // Check for missed random rings
+        if (result.missedRandomRings && result.missedRandomRings.length > 0) {
+          console.log('🔔 Missed random rings detected:', result.missedRandomRings.length);
+          setMissedRings(result.missedRandomRings);
+          setShowRetroactiveRings(true);
+        } else {
+          Alert.alert(
+            '✅ Synced',
+            `Your offline attendance time (${Math.floor(result.acceptedDuration / 60)} minutes) has been accepted.`,
+            [{ text: 'OK' }]
+          );
+        }
+      } else {
+        console.error('❌ Offline sync failed:', result.error);
+        Alert.alert(
+          '⚠️ Sync Failed',
+          result.error || 'Failed to sync offline attendance. Please try again.',
+          [{ text: 'OK' }]
+        );
+      }
+    } catch (error) {
+      console.error('❌ Error in offline sync:', error);
+      Alert.alert(
+        '❌ Error',
+        'An error occurred while syncing offline attendance.',
+        [{ text: 'OK' }]
+      );
+    }
+  };
+
+  // OFFLINE TIMER: Handle retroactive ring verification
+  const handleRingsVerified = async (verifiedRings) => {
+    try {
+      console.log('✅ Verifying missed rings:', verifiedRings.length);
+      
+      const response = await fetch(`${SOCKET_URL}/api/attendance/verify-missed-rings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          studentId: studentId,
+          offlineEventId: offlineTimer.offlineState.currentEventId,
+          verifiedRings: verifiedRings
+        })
+      });
+      
+      const result = await response.json();
+      
+      if (result.success) {
+        console.log('✅ Rings verified, additional time added:', result.additionalTimeAdded);
+        
+        // Update server timer
+        setServerTimerData(prev => ({
+          ...prev,
+          attendedSeconds: result.newServerTimer
+        }));
+        
+        Alert.alert(
+          '✅ Verified',
+          `Your full offline attendance time has been accepted. Additional ${Math.floor(result.additionalTimeAdded / 60)} minutes added.`,
+          [{ text: 'OK' }]
+        );
+      } else {
+        Alert.alert('Error', 'Failed to verify random rings');
+      }
+      
+      setShowRetroactiveRings(false);
+    } catch (error) {
+      console.error('❌ Error verifying rings:', error);
+      Alert.alert('Error', 'Failed to verify random rings');
+      setShowRetroactiveRings(false);
+    }
+  };
+
+  // OFFLINE TIMER: Handle ring verification timeout
+  const handleRingsTimeout = (verifiedRings) => {
+    console.log('⏰ Ring verification timeout, verified:', verifiedRings.length);
+    setShowRetroactiveRings(false);
+    Alert.alert(
+      '⚠️ Verification Incomplete',
+      'Your offline attendance time has been limited due to missed random ring verification.',
+      [{ text: 'OK' }]
+    );
+  };
 
   useEffect(() => {
     // Initialize server time synchronization (CRITICAL for security)
@@ -3189,6 +3353,38 @@ export default function App() {
           teacherData={userData}
           onLogout={handleLogout}
         />
+        
+        {/* OFFLINE TIMER: Retroactive Random Ring Dialog */}
+        <RetroactiveRandomRingDialog
+          visible={showRetroactiveRings}
+          missedRings={missedRings}
+          onVerify={handleRingsVerified}
+          onTimeout={handleRingsTimeout}
+          onClose={() => setShowRetroactiveRings(false)}
+          theme={theme}
+        />
+        
+        {/* OFFLINE TIMER: Offline Status Indicator */}
+        {selectedRole === 'student' && offlineTimer.isOffline && (
+          <View style={[styles.offlineIndicator, { 
+            backgroundColor: theme.cardBackground, 
+            borderColor: theme.border 
+          }]}>
+            <Text style={[styles.offlineTitle, { color: theme.text }]}>
+              📴 Offline Mode
+            </Text>
+            <Text style={[styles.offlineText, { color: theme.textSecondary }]}>
+              WiFi: {offlineTimer.wifiConnected ? '✅ Connected' : '❌ Disconnected'}
+            </Text>
+            <Text style={[styles.offlineText, { color: theme.textSecondary }]}>
+              Duration: {offlineTimer.formatOfflineTime(offlineTimer.offlineTimer)}
+            </Text>
+            <Text style={[styles.offlineText, { color: theme.textSecondary }]}>
+              Checks: {offlineTimer.offlineState.wifiChecks}
+            </Text>
+          </View>
+        )}
+        
         {/* Semester Selector - Only for Teachers */}
         {selectedRole === 'teacher' && (
           <SemesterSelector
@@ -5328,5 +5524,29 @@ const styles = StyleSheet.create({
     color: '#00d9ff',
     textAlign: 'center',
     marginTop: 15,
+  },
+  // OFFLINE TIMER STYLES
+  offlineIndicator: {
+    position: 'absolute',
+    top: 100,
+    right: 20,
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: 2,
+    elevation: 5,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.25,
+    shadowRadius: 4,
+    zIndex: 1000,
+  },
+  offlineTitle: {
+    fontSize: 14,
+    fontWeight: 'bold',
+    marginBottom: 4,
+  },
+  offlineText: {
+    fontSize: 12,
+    marginBottom: 2,
   },
 });
